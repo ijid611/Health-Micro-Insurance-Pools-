@@ -10,6 +10,12 @@
 (define-constant ERR_ALREADY_VOTED (err u108))
 (define-constant ERR_INVALID_AMOUNT (err u109))
 (define-constant ERR_POOL_INACTIVE (err u110))
+(define-constant REPUTATION_PREMIUM_BONUS u10)
+(define-constant REPUTATION_VOTE_BONUS u5)
+(define-constant REPUTATION_INACTIVITY_PENALTY u3)
+(define-constant REPUTATION_REWARD_THRESHOLD u100)
+(define-constant ERR_REPUTATION_INSUFFICIENT (err u111))
+
 
 (define-data-var pool-counter uint u0)
 (define-data-var claim-counter uint u0)
@@ -271,4 +277,92 @@
 
 (define-read-only (get-claim-count)
   (var-get claim-counter)
+)
+
+
+(define-map member-reputation
+  { pool-id: uint, member: principal }
+  {
+    score: uint,
+    premium-streak: uint,
+    votes-cast: uint,
+    last-activity: uint,
+    total-rewards: uint
+  }
+)
+
+(define-private (update-reputation (pool-id uint) (member principal) (action (string-ascii 20)))
+  (let
+    (
+      (current-rep (default-to 
+        { score: u0, premium-streak: u0, votes-cast: u0, last-activity: u0, total-rewards: u0 }
+        (map-get? member-reputation { pool-id: pool-id, member: member })
+      ))
+      (new-score (if (is-eq action "premium")
+        (+ (get score current-rep) REPUTATION_PREMIUM_BONUS)
+        (if (is-eq action "vote")
+          (+ (get score current-rep) REPUTATION_VOTE_BONUS)
+          (get score current-rep)
+        )
+      ))
+      (new-streak (if (is-eq action "premium")
+        (+ (get premium-streak current-rep) u1)
+        (get premium-streak current-rep)
+      ))
+      (new-votes (if (is-eq action "vote")
+        (+ (get votes-cast current-rep) u1)
+        (get votes-cast current-rep)
+      ))
+    )
+    (map-set member-reputation
+      { pool-id: pool-id, member: member }
+      {
+        score: new-score,
+        premium-streak: new-streak,
+        votes-cast: new-votes,
+        last-activity: stacks-block-height,
+        total-rewards: (get total-rewards current-rep)
+      }
+    )
+    (ok new-score)
+  )
+)
+
+(define-public (claim-reputation-reward (pool-id uint))
+  (let
+    (
+      (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR_POOL_NOT_FOUND))
+      (member-data (unwrap! (map-get? pool-members { pool-id: pool-id, member: tx-sender }) ERR_NOT_MEMBER))
+      (reputation (unwrap! (map-get? member-reputation { pool-id: pool-id, member: tx-sender }) ERR_REPUTATION_INSUFFICIENT))
+      (reward-amount (/ (get premium-amount pool) u10))
+    )
+    (asserts! (get active member-data) ERR_NOT_MEMBER)
+    (asserts! (>= (get score reputation) REPUTATION_REWARD_THRESHOLD) ERR_REPUTATION_INSUFFICIENT)
+    (asserts! (>= (get total-funds pool) reward-amount) ERR_INSUFFICIENT_FUNDS)
+    
+    (try! (as-contract (stx-transfer? reward-amount tx-sender tx-sender)))
+    
+    (map-set pools
+      { pool-id: pool-id }
+      (merge pool { total-funds: (- (get total-funds pool) reward-amount) })
+    )
+    
+    (map-set member-reputation
+      { pool-id: pool-id, member: tx-sender }
+      (merge reputation {
+        score: (- (get score reputation) REPUTATION_REWARD_THRESHOLD),
+        total-rewards: (+ (get total-rewards reputation) reward-amount)
+      })
+    )
+    
+    (ok reward-amount)
+  )
+)
+
+(define-read-only (get-member-reputation (pool-id uint) (member principal))
+  (map-get? member-reputation { pool-id: pool-id, member: member })
+)
+
+(define-read-only (get-reputation-leaderboard (pool-id uint))
+  (ok "Use off-chain indexing for leaderboard functionality")
 )

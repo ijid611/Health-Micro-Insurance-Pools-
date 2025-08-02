@@ -16,6 +16,14 @@
 (define-constant REPUTATION_REWARD_THRESHOLD u100)
 (define-constant ERR_REPUTATION_INSUFFICIENT (err u111))
 
+(define-constant EMERGENCY_FUND_THRESHOLD u5000000)
+(define-constant MIN_EMERGENCY_CONTRIBUTION u100000)
+(define-constant ERR_EMERGENCY_THRESHOLD_NOT_MET (err u112))
+(define-constant ERR_INSUFFICIENT_EMERGENCY_FUNDS (err u113))
+
+(define-data-var emergency-fund-total uint u0)
+(define-data-var emergency-claim-counter uint u0)
+
 
 (define-data-var pool-counter uint u0)
 (define-data-var claim-counter uint u0)
@@ -365,4 +373,110 @@
 
 (define-read-only (get-reputation-leaderboard (pool-id uint))
   (ok "Use off-chain indexing for leaderboard functionality")
+)
+
+
+(define-map emergency-fund-contributions
+  { pool-id: uint }
+  { amount: uint, contributed-at: uint }
+)
+
+(define-map emergency-claims
+  { emergency-claim-id: uint }
+  {
+    pool-id: uint,
+    claimant: principal,
+    amount: uint,
+    description: (string-ascii 200),
+    approved: bool,
+    processed: bool,
+    created-at: uint
+  }
+)
+
+(define-public (contribute-to-emergency-fund (pool-id uint) (amount uint))
+  (let
+    (
+      (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR_POOL_NOT_FOUND))
+      (member-data (unwrap! (map-get? pool-members { pool-id: pool-id, member: tx-sender }) ERR_NOT_MEMBER))
+    )
+    (asserts! (is-eq (get admin pool) tx-sender) ERR_UNAUTHORIZED)
+    (asserts! (>= amount MIN_EMERGENCY_CONTRIBUTION) ERR_INVALID_AMOUNT)
+    (asserts! (>= (get total-funds pool) amount) ERR_INSUFFICIENT_FUNDS)
+    
+    (map-set emergency-fund-contributions
+      { pool-id: pool-id }
+      { amount: amount, contributed-at: stacks-block-height }
+    )
+    
+    (map-set pools
+      { pool-id: pool-id }
+      (merge pool { total-funds: (- (get total-funds pool) amount) })
+    )
+    
+    (var-set emergency-fund-total (+ (var-get emergency-fund-total) amount))
+    (ok amount)
+  )
+)
+
+(define-public (submit-emergency-claim (pool-id uint) (amount uint) (description (string-ascii 200)))
+  (let
+    (
+      (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR_POOL_NOT_FOUND))
+      (member-data (unwrap! (map-get? pool-members { pool-id: pool-id, member: tx-sender }) ERR_NOT_MEMBER))
+      (new-emergency-claim-id (+ (var-get emergency-claim-counter) u1))
+    )
+    (asserts! (get active member-data) ERR_NOT_MEMBER)
+    (asserts! (>= amount EMERGENCY_FUND_THRESHOLD) ERR_EMERGENCY_THRESHOLD_NOT_MET)
+    (asserts! (>= (var-get emergency-fund-total) amount) ERR_INSUFFICIENT_EMERGENCY_FUNDS)
+    
+    (map-set emergency-claims
+      { emergency-claim-id: new-emergency-claim-id }
+      {
+        pool-id: pool-id,
+        claimant: tx-sender,
+        amount: amount,
+        description: description,
+        approved: false,
+        processed: false,
+        created-at: stacks-block-height
+      }
+    )
+    
+    (var-set emergency-claim-counter new-emergency-claim-id)
+    (ok new-emergency-claim-id)
+  )
+)
+
+(define-public (approve-emergency-claim (emergency-claim-id uint))
+  (let
+    (
+      (emergency-claim (unwrap! (map-get? emergency-claims { emergency-claim-id: emergency-claim-id }) ERR_CLAIM_NOT_FOUND))
+    )
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (not (get processed emergency-claim)) ERR_CLAIM_ALREADY_PROCESSED)
+    
+    (try! (as-contract (stx-transfer? (get amount emergency-claim) tx-sender (get claimant emergency-claim))))
+    
+    (var-set emergency-fund-total (- (var-get emergency-fund-total) (get amount emergency-claim)))
+    
+    (map-set emergency-claims
+      { emergency-claim-id: emergency-claim-id }
+      (merge emergency-claim { approved: true, processed: true })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-emergency-fund-total)
+  (var-get emergency-fund-total)
+)
+
+(define-read-only (get-emergency-claim (emergency-claim-id uint))
+  (map-get? emergency-claims { emergency-claim-id: emergency-claim-id })
+)
+
+(define-read-only (get-pool-emergency-contribution (pool-id uint))
+  (map-get? emergency-fund-contributions { pool-id: pool-id })
 )

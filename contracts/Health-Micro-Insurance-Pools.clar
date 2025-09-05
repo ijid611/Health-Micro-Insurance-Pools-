@@ -16,6 +16,11 @@
 (define-constant REPUTATION_REWARD_THRESHOLD u100)
 (define-constant ERR_REPUTATION_INSUFFICIENT (err u111))
 
+(define-constant INACTIVITY_THRESHOLD u100)
+(define-constant REACTIVATION_FEE_MULTIPLIER u2)
+(define-constant ERR_MEMBER_SUSPENDED (err u114))
+(define-constant ERR_REACTIVATION_FEE_REQUIRED (err u115))
+
 (define-constant EMERGENCY_FUND_THRESHOLD u5000000)
 (define-constant MIN_EMERGENCY_CONTRIBUTION u100000)
 (define-constant ERR_EMERGENCY_THRESHOLD_NOT_MET (err u112))
@@ -479,4 +484,103 @@
 
 (define-read-only (get-pool-emergency-contribution (pool-id uint))
   (map-get? emergency-fund-contributions { pool-id: pool-id })
+)
+
+(define-map member-activity
+  { pool-id: uint, member: principal }
+  { last-premium-block: uint, last-vote-block: uint, suspended: bool }
+)
+
+(define-private (check-member-activity (pool-id uint) (member principal))
+  (let
+    (
+      (activity-data (default-to 
+        { last-premium-block: u0, last-vote-block: u0, suspended: false }
+        (map-get? member-activity { pool-id: pool-id, member: member })
+      ))
+      (current-block stacks-block-height)
+      (is-inactive (and 
+        (> (- current-block (get last-premium-block activity-data)) INACTIVITY_THRESHOLD)
+        (> (- current-block (get last-vote-block activity-data)) INACTIVITY_THRESHOLD)
+      ))
+    )
+    (if is-inactive
+      (begin
+        (map-set member-activity
+          { pool-id: pool-id, member: member }
+          (merge activity-data { suspended: true })
+        )
+        true
+      )
+      false
+    )
+    (get suspended (default-to activity-data 
+      (map-get? member-activity { pool-id: pool-id, member: member })
+    ))
+  )
+)
+
+(define-private (update-member-activity (pool-id uint) (member principal) (activity-type (string-ascii 20)))
+  (let
+    (
+      (current-activity (default-to 
+        { last-premium-block: u0, last-vote-block: u0, suspended: false }
+        (map-get? member-activity { pool-id: pool-id, member: member })
+      ))
+      (new-premium-block (if (is-eq activity-type "premium") 
+        stacks-block-height 
+        (get last-premium-block current-activity)
+      ))
+      (new-vote-block (if (is-eq activity-type "vote") 
+        stacks-block-height 
+        (get last-vote-block current-activity)
+      ))
+    )
+    (map-set member-activity
+      { pool-id: pool-id, member: member }
+      {
+        last-premium-block: new-premium-block,
+        last-vote-block: new-vote-block,
+        suspended: false
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (reactivate-membership (pool-id uint))
+  (let
+    (
+      (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR_POOL_NOT_FOUND))
+      (member-data (unwrap! (map-get? pool-members { pool-id: pool-id, member: tx-sender }) ERR_NOT_MEMBER))
+      (activity-data (unwrap! (map-get? member-activity { pool-id: pool-id, member: tx-sender }) ERR_NOT_MEMBER))
+      (reactivation-fee (* (get premium-amount pool) REACTIVATION_FEE_MULTIPLIER))
+    )
+    (asserts! (get suspended activity-data) (ok true))
+    (asserts! (>= (stx-get-balance tx-sender) reactivation-fee) ERR_REACTIVATION_FEE_REQUIRED)
+    
+    (try! (stx-transfer? reactivation-fee tx-sender (as-contract tx-sender)))
+    (unwrap! (update-member-activity pool-id tx-sender "premium") ERR_UNAUTHORIZED)
+    
+    (map-set pools
+      { pool-id: pool-id }
+      (merge pool { total-funds: (+ (get total-funds pool) reactivation-fee) })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-member-activity (pool-id uint) (member principal))
+  (map-get? member-activity { pool-id: pool-id, member: member })
+)
+
+(define-read-only (is-member-active (pool-id uint) (member principal))
+  (let
+    ((activity-data (default-to 
+      { last-premium-block: u0, last-vote-block: u0, suspended: false }
+      (map-get? member-activity { pool-id: pool-id, member: member })
+    )))
+    (not (get suspended activity-data))
+  )
 )

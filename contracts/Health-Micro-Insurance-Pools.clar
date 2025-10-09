@@ -598,6 +598,7 @@
   }
 )
 
+
 (define-private (calculate-pool-health (pool-id uint))
   (let
     (

@@ -584,3 +584,96 @@
     (not (get suspended activity-data))
   )
 )
+
+(define-map pool-health-metrics
+  { pool-id: uint }
+  {
+    total-claims-submitted: uint,
+    total-claims-approved: uint,
+    total-claims-value: uint,
+    claim-to-premium-ratio: uint,
+    average-claim-size: uint,
+    risk-score: uint,
+    last-calculated: uint
+  }
+)
+
+(define-private (calculate-pool-health (pool-id uint))
+  (let
+    (
+      (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR_POOL_NOT_FOUND))
+      (current-metrics (default-to
+        { 
+          total-claims-submitted: u0,
+          total-claims-approved: u0,
+          total-claims-value: u0,
+          claim-to-premium-ratio: u0,
+          average-claim-size: u0,
+          risk-score: u0,
+          last-calculated: u0
+        }
+        (map-get? pool-health-metrics { pool-id: pool-id })
+      ))
+      (total-premiums-collected (* (get member-count pool) (get premium-amount pool)))
+      (total-claims (get total-claims-value current-metrics))
+      (ratio (if (> total-premiums-collected u0)
+        (/ (* total-claims u100) total-premiums-collected)
+        u0
+      ))
+      (avg-claim (if (> (get total-claims-approved current-metrics) u0)
+        (/ total-claims (get total-claims-approved current-metrics))
+        u0
+      ))
+      (risk (if (> ratio u80) u3
+        (if (> ratio u50) u2 u1)
+      ))
+    )
+    (map-set pool-health-metrics
+      { pool-id: pool-id }
+      {
+        total-claims-submitted: (get total-claims-submitted current-metrics),
+        total-claims-approved: (get total-claims-approved current-metrics),
+        total-claims-value: total-claims,
+        claim-to-premium-ratio: ratio,
+        average-claim-size: avg-claim,
+        risk-score: risk,
+        last-calculated: stacks-block-height
+      }
+    )
+    (ok ratio)
+  )
+)
+
+(define-public (update-pool-metrics (pool-id uint) (claim-id uint) (approved bool))
+  (let
+    (
+      (claim (unwrap! (map-get? claims { claim-id: claim-id }) ERR_CLAIM_NOT_FOUND))
+      (current-metrics (default-to
+        { total-claims-submitted: u0, total-claims-approved: u0, total-claims-value: u0, claim-to-premium-ratio: u0, average-claim-size: u0, risk-score: u0, last-calculated: u0 }
+        (map-get? pool-health-metrics { pool-id: pool-id })
+      ))
+    )
+    (asserts! (is-eq pool-id (get pool-id claim)) ERR_POOL_NOT_FOUND)
+    
+    (map-set pool-health-metrics
+      { pool-id: pool-id }
+      (merge current-metrics {
+        total-claims-submitted: (+ (get total-claims-submitted current-metrics) u1),
+        total-claims-approved: (if approved (+ (get total-claims-approved current-metrics) u1) (get total-claims-approved current-metrics)),
+        total-claims-value: (if approved (+ (get total-claims-value current-metrics) (get amount claim)) (get total-claims-value current-metrics))
+      })
+    )
+    (calculate-pool-health pool-id)
+  )
+)
+
+(define-read-only (get-pool-health-metrics (pool-id uint))
+  (map-get? pool-health-metrics { pool-id: pool-id })
+)
+
+(define-read-only (get-pool-risk-level (pool-id uint))
+  (let
+    ((metrics (unwrap! (map-get? pool-health-metrics { pool-id: pool-id }) ERR_POOL_NOT_FOUND)))
+    (ok (get risk-score metrics))
+  )
+)

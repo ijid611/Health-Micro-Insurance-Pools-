@@ -678,3 +678,91 @@
     (ok (get risk-score metrics))
   )
 )
+
+(define-constant ERR_PREMIUM_CALCULATION_FAILED (err u116))
+
+(define-map member-pricing-data
+  { pool-id: uint, member: principal }
+  {
+    claims-filed: uint,
+    claims-approved: uint,
+    total-claimed-value: uint,
+    pricing-multiplier: uint,
+    last-recalculated: uint
+  }
+)
+
+(define-private (calculate-member-multiplier (pool-id uint) (member principal))
+  (let
+    (
+      (pricing-data (default-to 
+        { claims-filed: u0, claims-approved: u0, total-claimed-value: u0, pricing-multiplier: u100, last-recalculated: u0 }
+        (map-get? member-pricing-data { pool-id: pool-id, member: member })
+      ))
+      (pool-metrics (default-to
+        { total-claims-submitted: u0, total-claims-approved: u0, total-claims-value: u0, claim-to-premium-ratio: u0, average-claim-size: u0, risk-score: u0, last-calculated: u0 }
+        (map-get? pool-health-metrics { pool-id: pool-id })
+      ))
+      (member-rep (default-to 
+        { score: u0, premium-streak: u0, votes-cast: u0, last-activity: u0, total-rewards: u0 }
+        (map-get? member-reputation { pool-id: pool-id, member: member })
+      ))
+      (claim-penalty (if (> (get claims-approved pricing-data) u0)
+        (* (get claims-approved pricing-data) u15)
+        u0
+      ))
+      (pool-risk-adjustment (* (get risk-score pool-metrics) u10))
+      (reputation-discount (if (> (get score member-rep) u50)
+        (/ (get score member-rep) u10)
+        u0
+      ))
+      (streak-discount (if (> (get premium-streak member-rep) u5)
+        u10
+        u0
+      ))
+      (base-multiplier u100)
+      (adjusted-multiplier (+ (+ (- base-multiplier reputation-discount) claim-penalty) pool-risk-adjustment))
+      (final-multiplier (- adjusted-multiplier streak-discount))
+    )
+    (if (< final-multiplier u50) u50 final-multiplier)
+  )
+)
+
+(define-public (get-member-premium (pool-id uint) (member principal))
+  (let
+    (
+      (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR_POOL_NOT_FOUND))
+      (base-premium (get premium-amount pool))
+      (multiplier (calculate-member-multiplier pool-id member))
+      (adjusted-premium (/ (* base-premium multiplier) u100))
+    )
+    (ok adjusted-premium)
+  )
+)
+
+(define-public (update-member-pricing (pool-id uint) (member principal) (claim-approved bool) (claim-value uint))
+  (let
+    (
+      (current-pricing (default-to 
+        { claims-filed: u0, claims-approved: u0, total-claimed-value: u0, pricing-multiplier: u100, last-recalculated: u0 }
+        (map-get? member-pricing-data { pool-id: pool-id, member: member })
+      ))
+      (new-multiplier (calculate-member-multiplier pool-id member))
+    )
+    (map-set member-pricing-data
+      { pool-id: pool-id, member: member }
+      {
+        claims-filed: (+ (get claims-filed current-pricing) u1),
+        claims-approved: (if claim-approved (+ (get claims-approved current-pricing) u1) (get claims-approved current-pricing)),
+        total-claimed-value: (if claim-approved (+ (get total-claimed-value current-pricing) claim-value) (get total-claimed-value current-pricing)),
+        pricing-multiplier: new-multiplier,
+        last-recalculated: stacks-block-height
+      }
+    )
+    (ok new-multiplier)
+  )
+)
+
+(define-read-only (get-member-pricing-data (pool-id uint) (member principal))
+  (map-get? member-pricing-data { pool-id: pool-id, member: member })
+)
